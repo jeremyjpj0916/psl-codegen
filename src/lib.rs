@@ -11,8 +11,12 @@ use std::path::Path;
 use std::str::FromStr;
 
 pub fn compile_psl<P: AsRef<Path>>(path: P) -> proc_macro2::TokenStream {
+    compile_list(&load_list(path))
+}
+
+fn compile_list(list: &List) -> TokenStream {
     let mut funcs = TokenStream::new();
-    let body = process(&mut funcs, path);
+    let body = process(&mut funcs, list);
 
     quote! {
             use crate::{Type, Info};
@@ -39,7 +43,7 @@ pub fn compile_psl<P: AsRef<Path>>(path: P) -> proc_macro2::TokenStream {
 #[derive(Debug, Clone, Copy)]
 struct Depth(usize);
 
-fn process<P: AsRef<Path>>(funcs: &mut TokenStream, path: P) -> TokenStream {
+fn load_list<P: AsRef<Path>>(path: P) -> List {
     let data = psl_lexer::request(psl_lexer::LIST_URL).expect("failed to download the list");
     let mut list = List::from_str(&data).expect("failed to build the list");
     std::fs::write(path, list.all().join("\r\n")).expect("failed to write the list to disk");
@@ -68,6 +72,10 @@ fn process<P: AsRef<Path>>(funcs: &mut TokenStream, path: P) -> TokenStream {
         list.rules = tlds.into_iter().collect();
     }
 
+    list
+}
+
+fn process(funcs: &mut TokenStream, list: &List) -> TokenStream {
     let mut tree = SequenceTrie::new();
     for val in list.rules.values() {
         for suffix in val {
@@ -277,7 +285,7 @@ impl Func {
 }
 
 fn ident(name: &str) -> syn::Ident {
-    syn::parse_str::<syn::Ident>(&name).unwrap()
+    syn::parse_str::<syn::Ident>(name).unwrap()
 }
 
 fn pat(label: &str) -> (TokenStream, TokenStream) {
@@ -307,6 +315,15 @@ fn build(
     let mut body = TokenStream::new();
     let mut footer = TokenStream::new();
 
+    let wildcard_typ = list
+        .iter()
+        .find(|(label, _)| label.as_str() == "_")
+        .and_then(|(_, tree)| tree.value())
+        .map(|typ| match typ {
+            Type::Icann => quote!(Icann),
+            Type::Private => quote!(Private),
+        });
+
     for (i, (label, tree)) in list.into_iter().enumerate() {
         let typ = match tree.value() {
             Some(val) => {
@@ -323,6 +340,18 @@ fn build(
         let fident = ident(&name);
         let children = build(&name, tree.children_with_keys(), Depth(depth + 1), funcs);
         let (pat, len) = pat(label);
+        // A specific branch may fail to finish a deeper rule. Preserve the
+        // sibling wildcard match for the label already consumed by this branch.
+        let inherited_info = if let Some(typ) = &wildcard_typ {
+            let matched_len = if depth == 0 {
+                quote!(#len)
+            } else {
+                quote!(acc + 1 + #len)
+            };
+            quote!(Info { len: #matched_len, typ: Some(Type::#typ) })
+        } else {
+            quote!(info)
+        };
         let mut func = Func::new(fident.clone(), len, iter.clone());
 
         // Exception rules
@@ -398,7 +427,7 @@ fn build(
                 if typ.is_empty() {
                     funcs.append_all(func.root());
                     body.append_all(quote! {
-                        #pat => #fident(info),
+                        #pat => #fident(#inherited_info),
                     });
                 } else {
                     funcs.append_all(func.root_with_typ(typ));
@@ -409,7 +438,7 @@ fn build(
             } else if typ.is_empty() {
                 funcs.append_all(func.nested_root(children));
                 body.append_all(quote! {
-                    #pat => #fident(info, labels),
+                    #pat => #fident(#inherited_info, labels),
                 });
             } else {
                 funcs.append_all(func.nested_root_with_typ(typ, children));
@@ -425,7 +454,7 @@ fn build(
         } else if typ.is_empty() {
             funcs.append_all(func.inner(children));
             body.append_all(quote! {
-                #pat => #fident(info, labels, acc),
+                #pat => #fident(#inherited_info, labels, acc),
             });
         } else {
             funcs.append_all(func.inner_with_typ(typ, children));
@@ -463,3 +492,7 @@ fn array_expr(label: &str) -> syn::ExprArray {
     let label = format!("{:?}", label.as_bytes());
     syn::parse_str(&label).unwrap()
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/generated_lookup.rs"]
+mod generated_lookup;
